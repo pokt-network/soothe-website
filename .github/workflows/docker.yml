@@ -48,10 +48,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          # Harbor answers 404 to a client without the CI client certificate (pnf-ops mTLS
-          # rule since 2026-11-26), and buildx fetches its registry token without presenting
-          # one. So the image is written to an OCI archive and pushed by skopeo, which
-          # presents the certificate on the token request and on the push.
+          # Pushed by skopeo with the Harbor client certificate: buildx does not present it
+          # when it fetches its registry token.
           push: false
           outputs: ${{ env.PUSH == 'true' && format('type=oci,dest={0}/img.tar', runner.temp) || '' }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -73,8 +71,10 @@ jobs:
           printf '%s\n' "$CRT" > "$certs/client.cert"
           printf '%s\n' "$KEY" > "$certs/client.key"
           chmod 600 "$certs/client.key"
-          # metadata-action writes one tag per line; each is pushed.
+          # metadata-action writes one tag per line; each is pushed. With two tags the
+          # archive holds two entries, named by tag (org.opencontainers.image.ref.name),
+          # so each push picks its own: skopeo refuses an archive with more than one.
           for dest in $DEST; do
             skopeo copy --all --dest-cert-dir "$certs" --dest-creds "$USER:$PASS" \
-              "oci-archive:$RUNNER_TEMP/img.tar" "docker://$dest"
+              "oci-archive:$RUNNER_TEMP/img.tar:${dest##*:}" "docker://$dest"
           done
