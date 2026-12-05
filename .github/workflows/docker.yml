@@ -26,20 +26,10 @@ jobs:
     env:
       # Pull requests (including from forks) only build; pushes to the branch and manual runs also publish.
       PUSH: ${{ github.event_name != 'pull_request' }}
-      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
-      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Harbor
-        if: env.PUSH == 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: registry.infra.pocket.network
-          username: ${{ env.HARBOR_USERNAME }}
-          password: ${{ env.HARBOR_PASSWORD }}
 
       - name: Image tags and labels
         id: meta
@@ -53,13 +43,38 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
-      - name: Build and push
+      - name: Build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ env.PUSH == 'true' }}
+          # Harbor answers 404 to a client without the CI client certificate (pnf-ops mTLS
+          # rule since 2026-11-26), and buildx fetches its registry token without presenting
+          # one. So the image is written to an OCI archive and pushed by skopeo, which
+          # presents the certificate on the token request and on the push.
+          push: false
+          outputs: ${{ env.PUSH == 'true' && format('type=oci,dest={0}/img.tar', runner.temp) || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Push to Harbor with its client certificate
+        if: env.PUSH == 'true'
+        env:
+          CRT: ${{ secrets.HARBOR_CI_CERT }}
+          KEY: ${{ secrets.HARBOR_CI_KEY }}
+          USER: ${{ secrets.HARBOR_USERNAME }}
+          PASS: ${{ secrets.HARBOR_PASSWORD }}
+          DEST: ${{ steps.meta.outputs.tags }}
+        run: |
+          certs="$RUNNER_TEMP/harbor-certs"
+          mkdir -p "$certs"
+          printf '%s\n' "$CRT" > "$certs/client.cert"
+          printf '%s\n' "$KEY" > "$certs/client.key"
+          chmod 600 "$certs/client.key"
+          # metadata-action writes one tag per line; each is pushed.
+          for dest in $DEST; do
+            skopeo copy --all --dest-cert-dir "$certs" --dest-creds "$USER:$PASS" \
+              "oci-archive:$RUNNER_TEMP/img.tar" "docker://$dest"
+          done
